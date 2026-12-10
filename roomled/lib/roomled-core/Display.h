@@ -50,15 +50,26 @@ static constexpr uint8_t PANEL_POWER_PIN = 47;
 
 class Display {
  public:
-  bool begin(const SettingsData& settings) {
-    // 面板 5V 由高边开关控制（GPIO 高 = 供电）。必须先给面板上电并等电源稳定，
-    // 再初始化 DMA，否则面板在无电状态下收到信号会花屏、甚至被信号线倒灌供电。
-    pinMode(PANEL_POWER_PIN, OUTPUT);
-    digitalWrite(PANEL_POWER_PIN, LOW);
-    delay(20);
-    digitalWrite(PANEL_POWER_PIN, HIGH);
-    delay(120);
+  // 上电前把 HUB75 信号脚钉到安全电平：OE 拉高（低有效 = 关断输出），其余拉低。
+  // 不钉的话，从面板通电到 DMA 跑起来这 100ms 里引脚是悬空的，
+  // 移位寄存器收到的随机电平会直接点亮灯珠 —— 就是开机/上电那一下明显的毛刺。
+  void parkPanelPins(const HUB75_I2S_CFG& cfg) {
+    const int8_t pins[] = {cfg.gpio.r1, cfg.gpio.g1, cfg.gpio.b1, cfg.gpio.r2,
+                           cfg.gpio.g2, cfg.gpio.b2, cfg.gpio.a,   cfg.gpio.b,
+                           cfg.gpio.c,  cfg.gpio.d,  cfg.gpio.e,   cfg.gpio.lat,
+                           cfg.gpio.clk};
+    for (int8_t pin : pins) {
+      if (pin < 0) continue;
+      pinMode(pin, OUTPUT);
+      digitalWrite(pin, LOW);
+    }
+    if (cfg.gpio.oe >= 0) {
+      pinMode(cfg.gpio.oe, OUTPUT);
+      digitalWrite(cfg.gpio.oe, HIGH);  // OE 低有效，HIGH = 关断行驱动
+    }
+  }
 
+  bool begin(const SettingsData& settings) {
     HUB75_I2S_CFG cfg(PANEL_WIDTH, PANEL_HEIGHT, 1);
 
     if (settings.swapBlueGreen) {
@@ -103,6 +114,15 @@ class Display {
                                             : settings.minRefreshRate);
     cfg.min_refresh_rate = static_cast<uint8_t>(minRefresh);
 
+    // 面板 5V 由高边开关控制（GPIO 高 = 供电）。必须先给面板上电并等电源稳定，
+    // 再初始化 DMA，否则面板在无电状态下收到信号会花屏、甚至被信号线倒灌供电。
+    parkPanelPins(cfg);
+    pinMode(PANEL_POWER_PIN, OUTPUT);
+    digitalWrite(PANEL_POWER_PIN, LOW);
+    delay(20);
+    digitalWrite(PANEL_POWER_PIN, HIGH);
+    delay(120);
+
     panel_ = new MatrixPanel_I2S_DMA(cfg);
     if (!panel_->begin()) {
       panel_ = nullptr;
@@ -110,11 +130,15 @@ class Display {
     }
 
     theme_ = settings.theme;
+    // 第一帧固定 0 亮度全黑：DMA 刚起来时缓冲内容是未定义的，
+    // 直接按正常亮度输出会闪一下雪花，等主循环画完正式画面再恢复亮度
+    panel_->setBrightness8(0);
+    panel_->clearScreen();
+    panel_->flipDMABuffer();
+    setRotation(settings.rotation);
     panel_->setBrightness8(settings.brightness > MAX_BRIGHTNESS
                                ? MAX_BRIGHTNESS
                                : settings.brightness);
-    panel_->clearScreen();
-    setRotation(settings.rotation);
     powered_ = true;
     return true;
   }
@@ -161,17 +185,18 @@ class Display {
     contentOn_ = false;
   }
 
-  // 开屏：先断开再上电，保证面板电容放完电（避免热插拔浪涌），
-  // 等 5V 稳定后清屏，具体画面由主循环强制重绘
+  // 开屏：先把 DMA 刷成全黑再上电，顺序反了会把断电前最后一帧（比如坏点测试色）
+  // 在上电那 120ms 里直接闪出来；断电 20ms 顺便放掉面板电容，避免热插拔浪涌
   void screenOn() {
     if (!panel_ || powered_) return;
+    panel_->setBrightness8(0);
+    panel_->clearScreen();
+    panel_->flipDMABuffer();
+    delay(10);  // 让全黑帧先写进面板，此时还断着电，无害
     digitalWrite(PANEL_POWER_PIN, LOW);
     delay(20);
     digitalWrite(PANEL_POWER_PIN, HIGH);
     delay(120);
-    panel_->setBrightness8(0);
-    panel_->clearScreen();
-    panel_->flipDMABuffer();
     powered_ = true;
   }
 

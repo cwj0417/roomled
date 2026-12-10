@@ -22,3 +22,6 @@ dependencies.lock
 
 # 本仓库只归档已上墙的 roomled，epaper 单独管理
 epaper/
+
+# 主题预览图是 tools/preview 跑出来的产物，不入库
+roomled/tools/preview/out/
