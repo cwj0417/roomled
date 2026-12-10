@@ -1,0 +1,8 @@
+{
+  "name": "esp-common",
+  "version": "0.1.0",
+  "description": "Shared WiFi, NTP and HTTP helpers for roomled and epaper",
+  "build": {
+    "srcDir": "."
+  }
+}

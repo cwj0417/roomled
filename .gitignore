@@ -1,0 +1,24 @@
+# Ignore the "build" directory created by esp-idf
+build
+
+# Ignore the user-customized project configuration file.
+# (https://docs.espressif.com/projects/esp-idf/en/latest/esp32/api-reference/kconfig.html)
+sdkconfig*
+# Unignore the default project configuration file.
+!sdkconfig.defaults
+
+# Ignore IDE configs
+.vscode
+
+dependencies.lock
+
+# PlatformIO 构建产物（单个环境约 170MB，绝不入库）
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# macOS 目录索引
+.DS_Store
+
+# 本仓库只归档已上墙的 roomled，epaper 单独管理
+epaper/
