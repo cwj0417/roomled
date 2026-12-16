@@ -72,8 +72,8 @@ class GameServer {
       const int fd = c.client.fd();
       if (fd >= 0) {
         struct timeval tv;
-        tv.tv_sec = 1;
-        tv.tv_usec = 0;
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000;
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
       }
     }
@@ -183,7 +183,9 @@ class GameServer {
   static constexpr uint16_t kRxSize = 512;
   static constexpr uint16_t kMaxPayload = 256;
   static constexpr uint32_t kPingIntervalMs = 20000;
-  static constexpr uint32_t kIdleTimeoutMs = 180000;
+  // 设备每 20 秒发一次应用层 ping，正常页面会立刻回包；一分钟收不到任何数据
+  // 基本可以确定手机锁屏 / 页面进后台了。尽早踢掉，别让它的 TCP 发送缓冲一直占着堆
+  static constexpr uint32_t kIdleTimeoutMs = 60000;
   static constexpr uint32_t kResultHoldMs = 8000;
   static constexpr uint32_t kTankRematchMs = 60000;
 
@@ -241,7 +243,8 @@ class GameServer {
 
   // 注意：这里绝对不要调用 WiFi.setSleep()。实测在手柄刚连上时切射频省电模式，
   // 会让射频整块挂掉（点阵屏照常在跑，但局域网里彻底找不到设备，只能断电）。
-  // 省电模式改为开机时一次性设定（见 main.cpp 的 wifi.begin(..., false)）。
+  // 省电模式开机时一次性设定（见 main.cpp 的 wifi.begin(..., true)），运行期不切换；
+  // 唯一例外是 OTA 回调里临时关闭以保证传输速度。
 
   void pollClient(uint8_t index, uint32_t now) {
     WsClient& c = clients_[index];
@@ -367,7 +370,11 @@ class GameServer {
     } else if (!strcmp(type, "axis")) {
       axisPlayer(index, doc["x"] | 0, doc["y"] | 0);
     } else if (!strcmp(type, "pong")) {
-      pongPlayer(index, doc["y"] | 0.5f, (doc["hit"] | 0) != 0);
+      // 手柄回给应用层 ping 的 keepalive 也是 {t:"pong"}，没有 y 字段。
+      // 不区分的话每 20 秒会把球拍强行拉回正中间一次。
+      if (doc.containsKey("y")) {
+        pongPlayer(index, doc["y"] | 0.5f, (doc["hit"] | 0) != 0);
+      }
     } else if (!strcmp(type, "btn")) {
       buttonPlayer(index, doc["down"] | 1, now);
     } else if (!strcmp(type, "again")) {

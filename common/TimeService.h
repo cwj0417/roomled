@@ -50,6 +50,18 @@ class TimeService {
   // 1=周日 ... 7=周六
   int weekday() { return synced() ? tz_.weekday() : -1; }
 
+  // 本地小时序号：把本地墙上时间当作 UTC 求 epoch/3600。
+  // 用于按本地整点分桶（跨时区/夏令时也保持“本地几点”稳定），未同步返回 0
+  uint32_t localHourId() {
+    if (!synced()) return 0;
+    const time_t t = ezt::makeTime(
+        static_cast<uint8_t>(tz_.hour()), static_cast<uint8_t>(tz_.minute()), 0,
+        static_cast<uint8_t>(tz_.day()), static_cast<uint8_t>(tz_.month()),
+        static_cast<uint16_t>(tz_.year()));
+    if (t <= 0) return 0;
+    return static_cast<uint32_t>(t / 3600);
+  }
+
   String nowString() {
     if (!begun_ || ezt::timeStatus() != timeSet) return "--";
     return tz_.dateTime(settings_ && settings_->use24h ? "Y-m-d H:i:s" : "Y-m-d g:i:s A");

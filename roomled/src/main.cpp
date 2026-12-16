@@ -6,6 +6,7 @@
 #include "Settings.h"
 #include "Countdown.h"
 #include "Display.h"
+#include "EnvHistory.h"
 #include "EnvSensor.h"
 #include "GameServer.h"
 #include "PresenceSensor.h"
@@ -19,6 +20,7 @@ WiFiService wifi;
 TimeService timeService;
 WebService web;
 EnvSensor envSensor;
+EnvHistory envHistory;
 PresenceSensor presence;
 SleepMode sleepMode;
 CountdownTimer countdownTimer;
@@ -35,6 +37,7 @@ int lastThemeHour = -1;
 uint8_t appliedBrightness = 0xFF;
 bool otaStarted = false;
 int otaShownPercent = -1;
+bool otaScreenVisible = false;  // 升级开始那一刻屏幕是否本来就亮着
 int lastSceneMinute = -100;   // 静态主题上次绘制的分钟，-100 表示需要重绘
 uint8_t lastSceneTheme = 0xFF;  // 上次绘制的主题，0xFF 表示需要重绘
 
@@ -58,17 +61,17 @@ static void startOta() {
   ArduinoOTA.setHostname(wifi.hostname().c_str());
   ArduinoOTA.setPort(3232);
   ArduinoOTA.onStart([] {
-    Serial.println("\n[ota] update started");
-    // 升级期间临时关闭 WiFi 省电，避免每个数据包都要等 DTIM 唤醒
+    // OTA 期间必须临时关掉 modem sleep，否则传输会慢 2~3 倍
     WiFi.setSleep(false);
+    Serial.println("\n[ota] update started");
     otaShownPercent = 0;
-    // 面板可能因无人/睡眠已断电，升级画面必须强制恢复供电
-    display.screenOn();
-    // 亮度保持当前值，不额外调亮
-    display.renderOta(0);
+    // 屏幕本来关着就静默升级，不为升级特意点亮面板；
+    // 亮着的时候才接管画面显示进度。亮度保持当前值，不额外调亮。
+    otaScreenVisible = display.powered() && display.contentOn();
+    if (otaScreenVisible) display.renderOta(0);
   });
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    if (!total) return;
+    if (!otaScreenVisible || !total) return;
     const int percent = static_cast<int>(progress * 100 / total);
     if (percent == otaShownPercent) return;
     otaShownPercent = percent;
@@ -76,11 +79,12 @@ static void startOta() {
     display.renderOta(percent);
   });
   ArduinoOTA.onEnd([] {
+    WiFi.setSleep(true);
     Serial.println("\n[ota] finished, rebooting");
-    display.renderOta(100);
+    if (otaScreenVisible) display.renderOta(100);
   });
   ArduinoOTA.onError([](ota_error_t error) {
-    WiFi.setSleep(true);  // 升级失败，恢复省电
+    WiFi.setSleep(true);
     Serial.printf("\n[ota] error %u\n", static_cast<unsigned>(error));
     // 升级失败后强制重绘当前主题，避免静态主题停留在升级画面
     lastSceneTheme = 0xFF;
@@ -118,22 +122,29 @@ void setup() {
 
   // AHT20 + BMP280 环境传感器：SDA=10，SCL=11
   envSensor.begin(10, 11);
+  // 环境历史（每小时最高/最低）环形文件，存 LittleFS
+  envHistory.begin();
 
   // LD2410 人体存在雷达：RX=12，TX=13，OUT=14，5V 由 GPIO17 高边开关控制
   presence.begin(12, 13, 14, RADAR_POWER_PIN);
 
-  // 全局开启 modem sleep 省电；游戏期间也不再切（运行时切射频会弄挂 WiFi）
+  // 开启 modem sleep 省电（25~40mA，关闭时 90~130mA）：实测游戏手柄的
+  // 25Hz WebSocket 不受影响。省电模式只在开机设定一次，运行期间不再切换 ——
+  // 实测在手柄刚连上时切省电会让射频整块挂死，只能断电恢复。
+  // 唯一例外是 OTA：onStart 里临时 setSleep(false) 保证传输速度。
   wifi.begin(settings->data(), "roomled", "RoomLED-", true);
 }
 
 void loop() {
   wifi.update();
   envSensor.update();
+  envHistory.update(envSensor.data(), envSensor.ahtOk(), envSensor.bmpOk(),
+                    timeService);
   presence.update();
 
   if (wifi.consumeNetworkUp()) {
     web.begin(settings, &display, &timeService, &envSensor, &presence,
-              &countdownTimer, &game);
+              &countdownTimer, &game, &envHistory);
     game.begin(&display);
     timeService.begin(settings->data(), [] { Settings::instance().save(); });
     if (!otaStarted) {
@@ -160,6 +171,8 @@ void loop() {
   game.update(millis());
   // 屏幕坏点测试：无人操作超时后自动退出，避免关掉网页后整屏停在测试色
   display.tickPanelTest(millis());
+  // 上电缓起：面板上电后先最暗保持 500ms，到点再由这里恢复设定亮度
+  display.tickPower(millis());
   ezt::events();
 
   // 时间亮度表只在到达设定时刻时执行一次，之后手动亮度仍然有效
@@ -195,10 +208,13 @@ void loop() {
   const bool inSleepTime =
       cfg.sleepReminderEnabled && nowMinute >= 0 &&
       SleepMode::inWindow(nowMinute, cfg.sleepStartMinute, cfg.sleepEndMinute);
-  const bool inAlarmTime =
-      cfg.wakeAlarmEnabled && nowMinute >= 0 &&
+  // 起床提醒窗口：睡醒后这段时间内屏幕无条件真实上电（下面爆闪也用同一个窗口），
+  // 不再依赖雷达检测到人，否则早上没人动就一直黑屏
+  const bool inWakeWindow =
+      nowMinute >= 0 &&
       static_cast<int>((nowMinute - cfg.sleepEndMinute + 1440) % 1440) <
           cfg.alarmWindowMinutes;
+  const bool inAlarmTime = cfg.wakeAlarmEnabled && inWakeWindow;
   // 到强制关屏时间点后一直关屏，直到睡觉窗口结束
   const bool forceOffNow =
       inSleepTime &&
@@ -294,8 +310,8 @@ void loop() {
                  : (countdownActive ||
                     (sleepActive
                          ? (sleepPhase != SleepMode::Phase::Off && !forceOffNow)
-                         : (!cfg.presenceEnabled || presence.present() ||
-                            !presence.alive()))));
+                         : (inWakeWindow || !cfg.presenceEnabled ||
+                            presence.present() || !presence.alive()))));
 
   // 面板 5V 开关：熄灭持续 30 秒才断电，避免有人/无人频繁切换导致面板反复通断电；
   // 重新上电后强制重绘一帧，防止停在断电前的旧画面

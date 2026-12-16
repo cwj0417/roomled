@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <soc/gpio_struct.h>
 #include <ESP32-HUB75-MatrixPanel-I2S-DMA.h>
 
 #include "Settings.h"
@@ -47,11 +48,28 @@ static const uint32_t OTA_TITLE_GLYPHS[4][24] = {
 
 // 面板 5V 高边开关（AO3401 + S8050 倒相）：GPIO 高 = 供电，低 = 断电
 static constexpr uint8_t PANEL_POWER_PIN = 47;
+// 断电后先放 20ms，让面板母线电容泄放，避免热插拔式浪涌
+static constexpr uint16_t PANEL_DISCHARGE_MS = 20;
+// 上 5V 后等 500ms：地线松动问题修好后，原来为压瞬态放宽的 1.5s 可以收回
+static constexpr uint16_t PANEL_SETTLE_MS = 500;
+// 上电后先以 0 亮度出第一帧，保持 1000ms 再恢复设定亮度，避免冷态灯珠承受浪涌 + 亮度突变
+static constexpr uint16_t PANEL_WAKE_DARK_MS = 1000;
+// 临时诊断：开屏后固定按最低亮度跑，用来判断剩下的那一下闪是不是亮度台阶造成的
+static constexpr uint8_t PANEL_WAKE_BRIGHTNESS = 2;
 
 class Display {
  public:
+  // 面板上电：先断电 20ms 放掉母线电容，再上 5V 等 500ms 稳定。
+  // 调用前必须保证信号脚已钉死（OE 关断），否则等待期间会闪花屏。
+  void panelPowerOn() {
+    digitalWrite(PANEL_POWER_PIN, LOW);
+    delay(PANEL_DISCHARGE_MS);
+    digitalWrite(PANEL_POWER_PIN, HIGH);
+    delay(PANEL_SETTLE_MS);
+  }
+
   // 上电前把 HUB75 信号脚钉到安全电平：OE 拉高（低有效 = 关断输出），其余拉低。
-  // 不钉的话，从面板通电到 DMA 跑起来这 100ms 里引脚是悬空的，
+  // 不钉的话，从面板通电到 DMA 跑起来这段时间引脚是悬空的，
   // 移位寄存器收到的随机电平会直接点亮灯珠 —— 就是开机/上电那一下明显的毛刺。
   void parkPanelPins(const HUB75_I2S_CFG& cfg) {
     const int8_t pins[] = {cfg.gpio.r1, cfg.gpio.g1, cfg.gpio.b1, cfg.gpio.r2,
@@ -92,6 +110,15 @@ class Display {
     }
 
     cfg.gpio.e = settings.ePin;
+    // 记录最终使用的 14 根引脚，关屏时要把它们从 LCD 外设解绑
+    const int8_t hubPins[] = {cfg.gpio.r1, cfg.gpio.g1, cfg.gpio.b1,
+                              cfg.gpio.r2, cfg.gpio.g2, cfg.gpio.b2,
+                              cfg.gpio.a,  cfg.gpio.b,  cfg.gpio.c,
+                              cfg.gpio.d,  cfg.gpio.e,  cfg.gpio.lat,
+                              cfg.gpio.clk, cfg.gpio.oe};
+    hubPinCount_ = sizeof(hubPins) / sizeof(hubPins[0]);
+    for (uint8_t i = 0; i < hubPinCount_; i++) hubPins_[i] = hubPins[i];
+    oePin_ = cfg.gpio.oe;
     cfg.clkphase = false;
     // SM16237 这类带列下消影的驱动芯片，换行瞬间需要多个消隐时钟才能把上一行关断干净。
     // 默认只给 1 个时钟时，细内容会横向重影/撕裂，亮度调到 0 还会残留一层暗红底影。
@@ -114,14 +141,12 @@ class Display {
                                             : settings.minRefreshRate);
     cfg.min_refresh_rate = static_cast<uint8_t>(minRefresh);
 
-    // 面板 5V 由高边开关控制（GPIO 高 = 供电）。必须先给面板上电并等电源稳定，
-    // 再初始化 DMA，否则面板在无电状态下收到信号会花屏、甚至被信号线倒灌供电。
+    // 面板 5V 由高边开关控制（GPIO 高 = 供电）。必须先把面板上电、等电源稳定，
+    // 再初始化 DMA：反过来试过（DMA 先跑、面板后上电），DMA 会在面板无电时
+    // 用 3.3V 信号给模组 5V 轨倒灌供电，直接把 3.3V 拉塌触发 brownout。
     parkPanelPins(cfg);
     pinMode(PANEL_POWER_PIN, OUTPUT);
-    digitalWrite(PANEL_POWER_PIN, LOW);
-    delay(20);
-    digitalWrite(PANEL_POWER_PIN, HIGH);
-    delay(120);
+    panelPowerOn();
 
     panel_ = new MatrixPanel_I2S_DMA(cfg);
     if (!panel_->begin()) {
@@ -129,16 +154,27 @@ class Display {
       return false;
     }
 
+    // 记录每根 HUB75 信号脚当前的 GPIO matrix 输出配置。
+    // 关屏时解绑成普通 GPIO 拉低，开屏时原样写回，DMA 不需要停。
+    for (uint8_t i = 0; i < hubPinCount_; i++) {
+      const int8_t pin = hubPins_[i];
+      outCfg_[i] = pin >= 0 ? GPIO.func_out_sel_cfg[pin].val : 0;
+    }
+
     theme_ = settings.theme;
     // 第一帧固定 0 亮度全黑：DMA 刚起来时缓冲内容是未定义的，
-    // 直接按正常亮度输出会闪一下雪花，等主循环画完正式画面再恢复亮度
+    // 直接按正常亮度输出会闪一下雪花。
     panel_->setBrightness8(0);
     panel_->clearScreen();
     panel_->flipDMABuffer();
     setRotation(settings.rotation);
-    panel_->setBrightness8(settings.brightness > MAX_BRIGHTNESS
-                               ? MAX_BRIGHTNESS
-                               : settings.brightness);
+    // 亮度先不恢复：冷态灯珠 + 电源同时承受浪涌和亮度突变容易损伤，
+    // 保持最暗 PANEL_WAKE_DARK_MS 后再由 tickPower() 恢复
+    targetBrightness_ = settings.brightness > MAX_BRIGHTNESS
+                            ? MAX_BRIGHTNESS
+                            : settings.brightness;
+    wakeStartedMs_ = millis();
+    waking_ = true;
     powered_ = true;
     return true;
   }
@@ -150,6 +186,21 @@ class Display {
   void setBrightness(uint8_t value) {
     // 统一在出口处夹紧，保证任何来源（网页 / 时间表 / 爆闪）都不会超过上限
     if (value > MAX_BRIGHTNESS) value = MAX_BRIGHTNESS;
+    targetBrightness_ = value;
+    // 上电缓起期间只记目标值，等 tickPower() 到点再真正写 OE
+    if (!waking_) applyBrightness(value);
+  }
+
+  // 主循环每轮调用：面板上电后先保持最暗 PANEL_WAKE_DARK_MS，再按最低亮度点亮。
+  // 现在不直接回到设定亮度 —— 剩下的那一下闪要先确认是不是亮度台阶拉塌了 5V
+  void tickPower(uint32_t now) {
+    if (!waking_) return;
+    if (now - wakeStartedMs_ < PANEL_WAKE_DARK_MS) return;
+    waking_ = false;
+    if (powered_) applyBrightness(PANEL_WAKE_BRIGHTNESS);
+  }
+
+  void applyBrightness(uint8_t value) {
     if (panel_) panel_->setBrightness8(value);
   }
 
@@ -170,12 +221,12 @@ class Display {
   void setOffCountdown(uint8_t seconds) { offCountdown_ = seconds; }
   uint8_t offCountdown() const { return offCountdown_; }
 
-  // 关屏：先关亮度并刷一帧全黑，再断开面板 5V。
-  // DMA 仍在运行（库里没有可安全重启的 stop 接口），断电后数据线保持全黑输出；
-  // 若实测有信号倒灌导致的微亮/发热，需要在面板前加 74HC245 之类的缓冲。
+  // 关屏：先关亮度并刷一帧全黑，再断开面板 5V，最后把 14 根信号脚从 LCD 外设
+  // 解绑拉低。DMA 继续运行，但引脚已不再驱动，信号线不会经 ESD 二极管倒灌。
   void screenOff() {
     if (!panel_ || !powered_) return;
     testActive_ = false;
+    waking_ = false;  // 缓起未到点就断电，别再往断电的面板写亮度
     panel_->setBrightness8(0);
     panel_->clearScreen();
     panel_->flipDMABuffer();
@@ -183,21 +234,54 @@ class Display {
     digitalWrite(PANEL_POWER_PIN, LOW);
     powered_ = false;
     contentOn_ = false;
+    detachPanelPins();
+  }
+
+  // 把 14 根 HUB75 信号脚从 LCD 外设解绑：数据/时钟/地址拉低，OE 用内部上拉
+  // 保持高（面板没焊 10k，避免浮空随机点亮）。DMA 不停，开屏时原样恢复。
+  void detachPanelPins() {
+    if (pinsDetached_ || hubPinCount_ == 0) return;
+    for (uint8_t i = 0; i < hubPinCount_; i++) {
+      const int8_t pin = hubPins_[i];
+      if (pin < 0) continue;
+      pinMatrixOutDetach(static_cast<uint8_t>(pin), false, false);
+      if (pin == oePin_) {
+        pinMode(pin, INPUT_PULLUP);
+        continue;
+      }
+      pinMode(pin, OUTPUT);
+      digitalWrite(pin, LOW);
+    }
+    pinsDetached_ = true;
+  }
+
+  // 把保存的 GPIO matrix 配置写回，重新接上 LCD 信号。必须在面板上电前调用。
+  void attachPanelPins() {
+    if (!pinsDetached_) return;
+    for (uint8_t i = 0; i < hubPinCount_; i++) {
+      const int8_t pin = hubPins_[i];
+      if (pin < 0) continue;
+      pinMode(pin, OUTPUT);
+      GPIO.func_out_sel_cfg[static_cast<uint8_t>(pin)].val = outCfg_[i];
+    }
+    pinsDetached_ = false;
   }
 
   // 开屏：先把 DMA 刷成全黑再上电，顺序反了会把断电前最后一帧（比如坏点测试色）
-  // 在上电那 120ms 里直接闪出来；断电 20ms 顺便放掉面板电容，避免热插拔浪涌
+  // 在等待上电的几百毫秒里直接闪出来；上电后同样先最暗，由 tickPower() 恢复亮度
   void screenOn() {
     if (!panel_ || powered_) return;
     panel_->setBrightness8(0);
     panel_->clearScreen();
     panel_->flipDMABuffer();
     delay(10);  // 让全黑帧先写进面板，此时还断着电，无害
-    digitalWrite(PANEL_POWER_PIN, LOW);
-    delay(20);
-    digitalWrite(PANEL_POWER_PIN, HIGH);
-    delay(120);
+    // 先恢复信号脚与 LCD 外设的连接，再给面板上电，避免上电瞬间收到错位数据
+    attachPanelPins();
+    delay(5);
+    panelPowerOn();
     powered_ = true;
+    wakeStartedMs_ = millis();
+    waking_ = true;
   }
 
   void setRotation(uint8_t degrees) {
@@ -438,6 +522,16 @@ class Display {
   MatrixPanel_I2S_DMA* panel_ = nullptr;
   // 面板 5V 是否处于供电状态：断电期间所有绘制直接跳过，避免空转
   bool powered_ = false;
+  int8_t hubPins_[14] = {0};
+  uint8_t hubPinCount_ = 0;
+  int8_t oePin_ = -1;
+  // 每根信号脚 begin() 后的 GPIO matrix 输出配置，解绑/重绑时原样保存恢复
+  uint32_t outCfg_[14] = {0};
+  bool pinsDetached_ = false;
+  // 上电缓起：上电后先保持最暗 PANEL_WAKE_DARK_MS，tickPower() 到点恢复目标亮度
+  bool waking_ = false;
+  uint8_t targetBrightness_ = 0;
+  uint32_t wakeStartedMs_ = 0;
   bool manualOff_ = false;
   bool testActive_ = false;
   bool contentOn_ = false;

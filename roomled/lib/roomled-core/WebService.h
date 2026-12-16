@@ -7,6 +7,7 @@
 #include "Settings.h"
 #include "Countdown.h"
 #include "Display.h"
+#include "EnvHistory.h"
 #include "EnvSensor.h"
 #include "GamePage.h"
 #include "GameServer.h"
@@ -25,6 +26,8 @@
 //   POST /api/settings   修改配置（支持部分字段）
 //   GET  /api/status     运行状态 / 当前时间 / 游戏状态
 //   GET  /api/env        环境传感器读数与诊断信息
+//   GET  /api/env/history 环境历史曲线（每小时最高/最低，?hours=24|168|720）
+//   POST /mcp            MCP 服务（JSON-RPC 2.0，工具 get_env：温度/湿度/气压）
 //   POST /api/countdown  开始 / 取消倒计时
 //   POST /api/screen-test 屏幕坏点测试（next 换色 / stop 退出）
 //   POST /api/screen     手动开 / 关屏（{"on":true|false}）
@@ -35,7 +38,8 @@ class WebService {
  public:
   void begin(Settings* settings, Display* display, TimeService* timeService,
              EnvSensor* env = nullptr, PresenceSensor* presence = nullptr,
-             CountdownTimer* countdown = nullptr, GameServer* game = nullptr) {
+             CountdownTimer* countdown = nullptr, GameServer* game = nullptr,
+             EnvHistory* history = nullptr) {
     settings_ = settings;
     display_ = display;
     timeService_ = timeService;
@@ -43,6 +47,7 @@ class WebService {
     presence_ = presence;
     countdown_ = countdown;
     game_ = game;
+    history_ = history;
     if (game_) {
       server_.onWebSocket(
           [this](WiFiClient& client, const String& path, const String& key) {
@@ -85,6 +90,18 @@ class WebService {
       HttpApiServer::sendJson(client, 200, statusJson());
     } else if (request.method == "GET" && request.path == "/api/env") {
       HttpApiServer::sendJson(client, 200, envJson());
+    } else if (request.method == "GET" && request.path == "/api/env/history") {
+      HttpApiServer::sendJson(client, 200, historyJson(request.query));
+    } else if (request.method == "POST" && request.path == "/api/env/history") {
+      handleHistoryFlush(client);
+    } else if (request.method == "POST" && request.path == "/mcp") {
+      handleMcp(client, request.body);
+    } else if (request.path == "/mcp") {
+      // Streamable HTTP 的 SSE 回推通道没有实现，这里只接受 POST
+      HttpApiServer::sendJson(
+          client, 405,
+          "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32000,"
+          "\"message\":\"method not allowed, use POST\"}}");
     } else if (request.method == "POST" && request.path == "/api/countdown") {
       handleCountdown(client, request.body);
     } else if (request.method == "POST" && request.path == "/api/screen-test") {
@@ -229,7 +246,7 @@ class WebService {
 
   // 传感器诊断：没有实体读数时用来判断是 AHT20 还是 BMP280 掉线
   String envJson() {
-    StaticJsonDocument<768> doc;
+    StaticJsonDocument<1536> doc;
     if (!env_) {
       doc["ok"] = false;
       doc["error"] = "sensor not attached";
@@ -264,9 +281,203 @@ class WebService {
       doc["moveDist"] = presence_->movingDistance();
       doc["stillDist"] = presence_->stillDistance();
     }
+    if (history_) {
+      doc["histMounted"] = history_->mounted();
+      doc["histSize"] = history_->fileSize();
+      doc["histHour"] = history_->currentHour();
+      doc["histFlags"] = history_->currentFlags();
+      doc["histDirty"] = history_->pending();
+      doc["histFails"] = history_->writeFails();
+      doc["histWrites"] = history_->writeCount();
+      doc["histFlushAge"] = history_->flushAge();
+      doc["histReadHour"] = history_->readbackHour();
+      doc["histReadFlags"] = history_->readbackFlags();
+    }
     String payload;
     serializeJson(doc, payload);
     return payload;
+  }
+
+  // 曲线数据：hours 为时间范围，bucket 为聚合粒度（1=每小时，24=每天，720=每 30 天）
+  String historyJson(const String& query) {
+    uint32_t hours = 24;
+    const int key = query.indexOf("hours=");
+    if (key >= 0) {
+      hours = static_cast<uint32_t>(
+          constrain(query.substring(key + 6).toInt(), 1,
+                    static_cast<int>(EnvHistory::CAPACITY)));
+    }
+    uint16_t bucket = 1;
+    const int bkey = query.indexOf("bucket=");
+    if (bkey >= 0) {
+      bucket = static_cast<uint16_t>(
+          constrain(query.substring(bkey + 7).toInt(), 1, 8760));
+    }
+    const uint32_t nowHour = timeService_ ? timeService_->localHourId() : 0;
+    if (!history_) {
+      return "{\"now\":0,\"cap\":0,\"hours\":0,\"bucket\":1,\"recs\":[]}";
+    }
+    return history_->json(hours, bucket, nowHour);
+  }
+
+  // 诊断：立即写当前小时并读回
+  void handleHistoryFlush(WiFiClient& client) {
+    if (!history_) {
+      HttpApiServer::sendJson(client, 409, "{\"ok\":false}");
+      return;
+    }
+    const bool ok = history_->flushNow();
+    String payload = "{\"ok\":";
+    payload += ok ? "true" : "false";
+    payload += ",\"hour\":";
+    payload += static_cast<unsigned>(history_->currentHour());
+    payload += ",\"flags\":";
+    payload += static_cast<unsigned>(history_->currentFlags());
+    payload += ",\"readHour\":";
+    payload += static_cast<unsigned>(history_->readbackHour());
+    payload += ",\"readFlags\":";
+    payload += static_cast<unsigned>(history_->readbackFlags());
+    payload += '}';
+    HttpApiServer::sendJson(client, 200, payload);
+  }
+
+  // ---------- MCP ----------
+  // 最小实现：无状态 Streamable HTTP，只支持 POST（不发 Mcp-Session-Id、不维持 SSE）。
+  // 够用即可：initialize / ping / tools/list / tools/call 四个方法，工具只有 get_env。
+  void handleMcp(WiFiClient& client, const String& body) {
+    StaticJsonDocument<768> req;
+    if (deserializeJson(req, body) != DeserializationError::Ok) {
+      HttpApiServer::sendJson(client, 200,
+                              mcpError(req["id"], -32700, "parse error"));
+      return;
+    }
+
+    const String method = req["method"] | "";
+    JsonVariant id = req["id"];
+    // 批量请求（JSON 数组）没有实现，明确报错好过让对端等一个空响应
+    if (req.is<JsonArray>()) {
+      HttpApiServer::sendJson(
+          client, 200, mcpError(req["id"], -32600, "batch not supported"));
+      return;
+    }
+    // 通知（notifications/initialized 等没有 id）按规范回 202 空体
+    if (id.isNull()) {
+      sendAccepted(client);
+      return;
+    }
+
+    if (method == "initialize") {
+      // 原样回客户端的协议版本：本服务只用到 tools，版本差异不影响行为
+      const String version = req["params"]["protocolVersion"] | "2025-06-18";
+      String result = "{\"protocolVersion\":\"";
+      result += version;
+      result +=
+          "\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":"
+          "\"roomled\",\"version\":\"";
+      result += ROOMLED_VERSION;
+      result += "\"}}";
+      HttpApiServer::sendJson(client, 200, mcpResult(id, result));
+    } else if (method == "ping") {
+      HttpApiServer::sendJson(client, 200, mcpResult(id, "{}"));
+    } else if (method == "tools/list") {
+      static const char* const kTools =
+          "{\"tools\":[{\"name\":\"get_env\",\"description\":\"读取 roomled "
+          "所在房间的实时环境数据：温度（°C）、湿度（%）、气压（hPa）。传感"
+          "器为 AHT20 + BMP280，约 2 秒刷新一次。\",\"inputSchema\":{\"type\":"
+          "\"object\",\"properties\":{},\"additionalProperties\":false}}]}";
+      HttpApiServer::sendJson(client, 200, mcpResult(id, kTools));
+    } else if (method == "tools/call") {
+      handleMcpToolCall(client, req["params"], id);
+    } else {
+      HttpApiServer::sendJson(client, 200,
+                              mcpError(id, -32601, "method not found"));
+    }
+  }
+
+  void handleMcpToolCall(WiFiClient& client, JsonVariant params,
+                         JsonVariant id) {
+    const String name = params["name"] | "";
+    if (name != "get_env") {
+      HttpApiServer::sendJson(client, 200, mcpError(id, -32602, "unknown tool"));
+      return;
+    }
+    if (!env_) {
+      HttpApiServer::sendJson(client, 200,
+                              mcpResult(id, mcpText("传感器未接入", true)));
+      return;
+    }
+
+    const EnvReading& e = env_->data();
+    const float t = roundf(e.temperature * 10.0f) / 10.0f;
+    const float h = roundf(e.humidity);
+    const float p = roundf(e.pressure);
+    const String stamp =
+        timeService_ && timeService_->synced() ? timeService_->nowString()
+                                               : String("--");
+
+    // 文本给模型看，structuredContent 给按字段取值用；换行在 JSON 里必须转义
+    char text[192];
+    snprintf(text, sizeof(text),
+             "%s温度 %.1f °C\\n湿度 %.0f %%\\n气压 %.0f hPa\\n更新时间 %s",
+             e.valid ? "" : "（读数暂不可用）\\n", t, h, p, stamp.c_str());
+
+    char fields[128];
+    snprintf(fields, sizeof(fields),
+             "{\"temperature\":%.1f,\"humidity\":%.0f,\"pressure\":%.0f,"
+             "\"valid\":%s,\"updatedAt\":\"%s\"}",
+             t, h, p, e.valid ? "true" : "false", stamp.c_str());
+
+    String result = "{\"content\":[{\"type\":\"text\",\"text\":\"";
+    result += text;
+    result += "\"}],\"structuredContent\":";
+    result += fields;
+    result += ",\"isError\":";
+    result += e.valid ? "false" : "true";
+    result += '}';
+    HttpApiServer::sendJson(client, 200, mcpResult(id, result));
+  }
+
+  static String mcpResult(JsonVariant id, const String& result) {
+    String out = "{\"jsonrpc\":\"2.0\",\"id\":";
+    if (id.isNull()) {
+      out += "null";
+    } else {
+      serializeJson(id, out);
+    }
+    out += ",\"result\":";
+    out += result;
+    out += '}';
+    return out;
+  }
+
+  static String mcpError(JsonVariant id, int code, const char* message) {
+    String out = "{\"jsonrpc\":\"2.0\",\"id\":";
+    if (id.isNull()) {
+      out += "null";
+    } else {
+      serializeJson(id, out);
+    }
+    out += ",\"error\":{\"code\":";
+    out += code;
+    out += ",\"message\":\"";
+    out += message;
+    out += "\"}}";
+    return out;
+  }
+
+  // tools/call 的错误也按规范放进 result，而不是 JSON-RPC error
+  static String mcpText(const char* text, bool isError) {
+    String out = "{\"content\":[{\"type\":\"text\",\"text\":\"";
+    out += text;
+    out += "\"}],\"isError\":";
+    out += isError ? "true" : "false";
+    out += '}';
+    return out;
+  }
+
+  static void sendAccepted(WiFiClient& client) {
+    client.print(
+        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
   }
 
   bool applySettings(const String& body) {
@@ -560,5 +771,6 @@ class WebService {
   PresenceSensor* presence_ = nullptr;
   CountdownTimer* countdown_ = nullptr;
   GameServer* game_ = nullptr;
+  EnvHistory* history_ = nullptr;
   bool started_ = false;
 };

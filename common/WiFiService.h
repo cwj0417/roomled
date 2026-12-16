@@ -53,8 +53,17 @@ class WiFiService {
       }
     } else if (mode_ == Mode::Sta) {
       if (WiFi.status() == WL_CONNECTED) {
+        // 掉线期间 mDNS 可能已经跟着 netif 一起失效（射频重开、协议栈重建），
+        // 不重新注册的话设备会一直「能 ping 通 IP，但 xxx.local 永远解析不出来」
+        if (linkLost_) {
+          linkLost_ = false;
+          startMdns();
+          Serial.printf("[wifi] back online, ip=%s\n",
+                        WiFi.localIP().toString().c_str());
+        }
         reconnectTries_ = 0;
       } else if (millis() - lastReconnect_ > 15000) {
+        linkLost_ = true;
         lastReconnect_ = millis();
         if (++reconnectTries_ < 4) {
           Serial.println("[wifi] lost connection, reconnecting...");
@@ -106,6 +115,9 @@ class WiFiService {
   // 彻底重开射频：先关 WiFi 再按原凭据连一次。只用于 reconnect() 连续失败的场景。
   void restartRadio() {
     if (staSsid_.length() == 0) return;
+    // 必须显式收掉 mDNS：射频重开后 netif 是新的，旧 responder 已经名存实亡，
+    // 留在那里会让 xxx.local 彻底解析不出来（只剩 IP 能通）
+    MDNS.end();
     WiFi.disconnect(true, false);
     WiFi.mode(WIFI_OFF);
     delay(200);
@@ -115,9 +127,13 @@ class WiFiService {
     WiFi.begin(staSsid_.c_str(), staPwd_.c_str());
     stateSince_ = millis();
     lastReconnect_ = millis();
+    linkLost_ = true;  // 连上后由 update() 重新注册 mDNS
   }
 
-  void startMdns() {    if (MDNS.begin(hostname_.c_str())) {
+  // 允许重复调用：先收掉旧的 responder 再注册，用于断线 / 射频重开后的恢复
+  void startMdns() {
+    MDNS.end();
+    if (MDNS.begin(hostname_.c_str())) {
       MDNS.addService("http", "tcp", 80);
       Serial.printf("[wifi] mdns %s.local ready\n", hostname_.c_str());
     } else {
@@ -136,6 +152,7 @@ class WiFiService {
   unsigned long stateSince_ = 0;
   unsigned long lastReconnect_ = 0;
   uint8_t reconnectTries_ = 0;
+  bool linkLost_ = false;
   bool networkUp_ = false;
   bool allowPowerSave_ = true;
   String staSsid_;

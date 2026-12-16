@@ -46,9 +46,12 @@ python3 -m platformio run -d roomled -e esp32s3
 python3 -m platformio run -d epaper  -e esp32s3 -t upload
 python3 -m platformio run -d roomled -e esp32s3 -t upload
 
-# WiFi OTA（设备需先经 USB 烧录过一次带 OTA 的固件）
+# WiFi OTA（设备需先经 USB 烧录过一次带 OTA 的固件，走 esp32s3-ota 环境）
 python3 -m platformio run -d epaper  -e esp32s3-ota -t upload
-python3 -m platformio run -d roomled -e esp32s3 -t upload --upload-port roomled.local -O upload_protocol=espota
+python3 -m platformio run -d roomled -e esp32s3-ota -t upload
+
+# mDNS 解析不稳时改用 IP
+python3 -m platformio run -d roomled -e esp32s3-ota -t upload --upload-port 192.168.1.50
 ```
 
 设备地址：`epaper.local` / `roomled.local`（mDNS）。若 curl 超时，优先试 `curl -4`。
@@ -64,7 +67,7 @@ python3 -m platformio run -d roomled -e esp32s3 -t upload --upload-port roomled.
 - **雨图标**：只要天气码含雨就只画雨条、不带云；1/2/3 条对应小/中/大雨，每条断成两截、5px 粗。
 - **OLED**：一块屏，I2C `SDA=6 / SCL=7`；每秒刷新。温湿度来自 roomled `/api/env`（30 秒轮询，mDNS 解析失败回退固定 IP）。
 - **自动刷新时机**：开机、联网、跨天（0 点）、天气变化、网页 `/api/refresh`。
-- **睡觉时间**：默认 22:00~07:00（跨零点，网页可改），窗口内关 OLED、断开 WiFi、水墨屏保持 hibernate，ESP32 深睡。RTC 定时器单次上限约 71 分钟，所以按 1 小时分片睡，醒来先判断是否还在窗口；开机要先等 NTP 才能判断是否该睡（≤15 秒），半夜 WiFi 对不上时用 RTC 内存里的估算值继续睡。
+- **睡觉时间**：默认 22:00~07:00（跨零点，网页可改），窗口内只关 OLED 面板（SSD1306 DISPLAYOFF），水墨屏保持 hibernate，设备不深睡、WiFi 不断开，网页 / OTA / 环境数据整晚可用；到起床时间自动点亮 OLED。开机先等 NTP（≤15 秒）才能判断是否在窗口内。
 
 ## 5. roomled 关键实现
 

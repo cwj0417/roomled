@@ -96,6 +96,26 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
     letter-spacing: 1px;
   }
   .meta { margin-top: 10px; font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 8px 18px; }
+  /* MCP 地址行：等宽字体 + 可选中复制 */
+  .mcp-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+  .mcp-row code {
+    flex: 1 1 260px;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    padding: 11px 14px;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    background: #0b1118;
+    color: var(--accent);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    white-space: nowrap;
+    overflow-x: auto;
+    -webkit-user-select: text;
+    user-select: text;
+  }
+  .mcp-row button { flex: 0 0 auto; }
   .status-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-top: 18px; }
   .metric { background: #0b1118; border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
   .metric .k { font-size: 12px; color: var(--muted); letter-spacing: .2px; }
@@ -103,6 +123,19 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
   .metric .v small { font-size: 12px; font-weight: 500; color: var(--muted); margin-left: 4px; }
   .metric .s { margin-top: 4px; font-size: 11px; color: var(--muted); min-height: 15px; }
   .metric.bad .v { color: var(--danger); }
+  .metric[data-chart] { position: relative; cursor: pointer; transition: border-color .15s, background .15s; }
+  .metric[data-chart]:hover { border-color: #2b3d52; background: #0d141c; }
+  .metric[data-chart]:active { transform: scale(.99); }
+  .metric[data-chart]::after {
+    content: '›';
+    position: absolute;
+    top: 8px;
+    right: 12px;
+    font-size: 16px;
+    line-height: 1;
+    color: var(--muted);
+  }
+  .metric[data-chart]:hover::after { color: var(--accent); }
   .warn {
     display: none;
     margin: 0 0 14px;
@@ -272,6 +305,136 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
   }
   .toast.show { opacity: 1; transform: translate(-50%, 0); }
   .toast.err { border-color: #7f1d1d; color: #fca5a5; }
+  /* 环境曲线面板：点击温度 / 湿度 / 气压指标卡打开，整屏显示、三线合一 */
+  .chart-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    display: flex;
+    padding: 0;
+    background: rgba(3, 7, 11, .82);
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .18s;
+  }
+  .chart-overlay.open { opacity: 1; pointer-events: auto; }
+  .chart-sheet {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 18px;
+    background: linear-gradient(180deg, var(--panel2), var(--panel));
+    transform: translateY(10px);
+    transition: transform .18s;
+  }
+  .chart-overlay.open .chart-sheet { transform: none; }
+  .chart-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .chart-title { font-size: 16px; font-weight: 700; letter-spacing: .3px; }
+  .chart-ranges {
+    display: flex;
+    gap: 4px;
+    padding: 4px;
+    background: #0b1118;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+  }
+  .chart-ranges button {
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .chart-ranges button:hover { background: #16202c; color: var(--text); }
+  .chart-ranges button.active {
+    background: linear-gradient(135deg, rgba(34, 211, 238, .2), rgba(52, 211, 153, .2));
+    color: var(--text);
+  }
+  button.chart-close { padding: 8px 16px; font-size: 13px; }
+  .chart-meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .chart-legend { display: flex; flex-wrap: wrap; gap: 8px; }
+  .chart-legend button {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 13px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background: #0b1118;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 600;
+    opacity: .5;
+    transition: opacity .15s, border-color .15s;
+  }
+  .chart-legend button.on { opacity: 1; color: var(--text); border-color: #2b3d52; }
+  .chart-legend button i {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--c, #22d3ee);
+    flex: none;
+  }
+  .chart-legend button em {
+    font-style: normal;
+    font-weight: 500;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .chart-canvas-wrap {
+    position: relative;
+    flex: 1 1 auto;
+    min-height: 200px;
+    background: #0b1118;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  #chartCanvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  .chart-cursor {
+    position: absolute;
+    top: 12px;
+    bottom: 26px;
+    width: 1px;
+    background: rgba(34, 211, 238, .45);
+    pointer-events: none;
+    display: none;
+  }
+  .chart-tip {
+    position: absolute;
+    display: none;
+    pointer-events: none;
+    z-index: 2;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: #0f1720;
+    box-shadow: 0 12px 30px -12px #000;
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .chart-tip b { color: var(--accent); font-weight: 600; }
+  .chart-tip i {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 5px;
+    vertical-align: 0;
+  }
+  @media (max-width: 600px) {
+    .chart-sheet { padding: 14px 14px calc(14px + env(safe-area-inset-bottom)); gap: 10px; }
+    .chart-ranges button { padding: 7px 11px; font-size: 12px; }
+    .chart-legend button { padding: 6px 10px; font-size: 12px; }
+  }
   .card, .grid2 > *, .slot > *, main > * { min-width: 0; }
   .swatch {
     width: 14px;
@@ -342,17 +505,17 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
       <span id="syncMeta">时间未同步</span>
     </div>
     <div class="status-grid">
-      <div class="metric" id="mTemp">
+      <div class="metric" id="mTemp" data-chart="t" role="button" tabindex="0" title="查看温度曲线">
         <div class="k">温度</div>
         <div class="v">--<small>°C</small></div>
         <div class="s">AHT20</div>
       </div>
-      <div class="metric" id="mHum">
+      <div class="metric" id="mHum" data-chart="h" role="button" tabindex="0" title="查看湿度曲线">
         <div class="k">湿度</div>
         <div class="v">--<small>%</small></div>
         <div class="s">AHT20</div>
       </div>
-      <div class="metric" id="mPress">
+      <div class="metric" id="mPress" data-chart="p" role="button" tabindex="0" title="查看气压曲线">
         <div class="k">气压</div>
         <div class="v">--<small>hPa</small></div>
         <div class="s">BMP280</div>
@@ -378,7 +541,16 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
       </div>
     </div>
 
-    <p class="hint" style="margin:14px 0 0">关掉雷达后屏幕不再按人体检测亮灭。关屏后熄灭满 30 秒面板自动断电，倒数期间可「直接关屏」立刻断电。</p>
+    <p class="hint" style="margin:14px 0 0">关掉雷达后屏幕不再按人体检测亮灭。关屏后熄灭满 30 秒面板自动断电，倒数期间可「直接关屏」立刻断电。点击温度 / 湿度 / 气压卡片可查看每小时最高最低的历史曲线。</p>
+  </section>
+
+  <section class="card wide">
+    <div class="card-h"><span class="dot"></span><h2>MCP 接口</h2></div>
+    <p class="hint">把下面的地址填进支持 HTTP 的 MCP 客户端，AI 就能直接读取上面的温度、湿度、气压。</p>
+    <div class="mcp-row">
+      <code id="mcpUrl">http://roomled.local/mcp</code>
+      <button id="copyMcp" type="button">复制地址</button>
+    </div>
   </section>
 
   <section class="card wide">
@@ -501,7 +673,7 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
 
   <section class="card">
     <div class="card-h"><span class="dot"></span><h2>睡觉提醒</h2></div>
-    <p class="hint">睡觉时段内保持睡觉画面；有人静止或房间无人都会先等 30 秒，再开始 2 分钟倒计时，倒完关屏，期间有人移动则重新计时。人睡着时关屏后不再唤醒，房间无人时人回来会重新点亮。起床爆闪会在起床时间用板载 RGB 灯 1Hz 慢闪，检测到持续运动后停止。</p>
+    <p class="hint">睡觉时段内保持睡觉画面；检测到有人且静止后先等 30 秒，再开始 2 分钟倒计时，倒完关屏，期间有人移动则重新计时。房间无人不会关屏，只会保持睡觉画面；到强制关屏时间点则直接关屏。关屏后不再唤醒。起床爆闪会在起床时间用板载 RGB 灯 1Hz 慢闪，检测到持续运动后停止。</p>
     <div class="toggles">
       <label class="check"><input id="sleepReminder" type="checkbox" checked> 开启睡觉提醒</label>
       <label class="check"><input id="wakeAlarm" type="checkbox"> 起床爆闪（板载 RGB 灯）</label>
@@ -626,6 +798,35 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
 
 <div id="toast" class="toast"></div>
 
+<div id="chartOverlay" class="chart-overlay">
+  <div class="chart-sheet">
+    <div class="chart-head">
+      <div class="chart-title">环境曲线</div>
+      <button type="button" class="chart-close" id="chartClose">关闭</button>
+    </div>
+    <div class="chart-head">
+      <div class="chart-ranges" id="chartRanges">
+        <button type="button" data-hours="24" data-bucket="1" class="active">24 小时</button>
+        <button type="button" data-hours="168" data-bucket="1">7 天</button>
+        <button type="button" data-hours="720" data-bucket="1">30 天</button>
+        <button type="button" data-hours="8760" data-bucket="24">1 年</button>
+        <button type="button" data-hours="87600" data-bucket="720">10 年</button>
+      </div>
+      <div class="chart-meta" id="chartMeta">加载中</div>
+    </div>
+    <div class="chart-legend" id="chartLegend">
+      <button type="button" class="on" data-metric="t" style="--c:#fb923c"><i></i>温度<em></em></button>
+      <button type="button" class="on" data-metric="h" style="--c:#38bdf8"><i></i>湿度<em></em></button>
+      <button type="button" class="on" data-metric="p" style="--c:#a78bfa"><i></i>气压<em></em></button>
+    </div>
+    <div class="chart-canvas-wrap" id="chartWrap">
+      <canvas id="chartCanvas"></canvas>
+      <div class="chart-cursor" id="chartCursor"></div>
+      <div class="chart-tip" id="chartTip"></div>
+    </div>
+  </div>
+</div>
+
 <script>
   const $ = (id) => document.getElementById(id);
   let toastTimer = 0;
@@ -653,6 +854,305 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
     const response = await fetch(path, options);
     if (!response.ok) throw new Error('HTTP ' + response.status);
     return response.json();
+  }
+
+  // ---------- 环境历史曲线 ----------
+  // 数据来自 /api/env/history：每小时一条 [hour, tMin, tMax, hMin, hMax, pMin, pMax, flags]
+  const CHART_METRICS = {
+    t: { title: '温度', unit: '°C', lo: 1, hi: 2, bit: 1, colors: ['#fb923c', '#f43f5e'], digits: 1 },
+    h: { title: '湿度', unit: '%', lo: 3, hi: 4, bit: 2, colors: ['#38bdf8', '#22d3ee'], digits: 0 },
+    p: { title: '气压', unit: 'hPa', lo: 5, hi: 6, bit: 4, colors: ['#a78bfa', '#818cf8'], digits: 0 }
+  };
+  const chart = {
+    hours: 24,
+    bucket: 1,
+    data: null,
+    records: new Map(),
+    busy: false,
+    visible: { t: true, h: true, p: true }
+  };
+
+  function pad2(n) { return String(n).padStart(2, '0'); }
+
+  // hour 是“本地墙上时间当 UTC”的 epoch 小时，用 UTC getter 还原成设备本地时间
+  function chartDate(hour) { return new Date(hour * 3600000); }
+
+  // 一个数据桶覆盖的时间范围文案（1 小时 / 1 天 / 30 天不等）
+  function chartRangeLabel(hour, bucket) {
+    const d = chartDate(hour);
+    const md = (d.getUTCMonth() + 1) + '/' + d.getUTCDate();
+    if (bucket <= 1) {
+      return md + ' ' + pad2(d.getUTCHours()) + ':00–' + pad2(d.getUTCHours()) + ':59';
+    }
+    const e = chartDate(hour + bucket - 1);
+    const emd = (e.getUTCMonth() + 1) + '/' + e.getUTCDate();
+    return md === emd ? md : md + ' – ' + emd;
+  }
+
+  function fmtValue(v, digits) {
+    return digits ? Number(v).toFixed(digits) : String(Math.round(Number(v)));
+  }
+
+  function syncChartControls() {
+    document.querySelectorAll('#chartRanges button').forEach((b) => {
+      b.classList.toggle('active',
+        Number(b.dataset.hours) === chart.hours &&
+        Number(b.dataset.bucket) === chart.bucket);
+    });
+    document.querySelectorAll('#chartLegend button').forEach((b) => {
+      b.classList.toggle('on', !!chart.visible[b.dataset.metric]);
+    });
+  }
+
+  // 从哪张指标卡进入就只打开哪组数据，其它组可点图例再打开
+  function openChart(metric) {
+    chart.visible = {
+      t: metric === 't',
+      h: metric === 'h',
+      p: metric === 'p'
+    };
+    syncChartControls();
+    $('chartOverlay').classList.add('open');
+    document.body.style.overflow = 'hidden';
+    loadHistory();
+  }
+
+  function closeChart() {
+    $('chartOverlay').classList.remove('open');
+    document.body.style.overflow = '';
+    hideChartTip();
+  }
+
+  async function loadHistory() {
+    if (chart.busy) return;
+    chart.busy = true;
+    $('chartMeta').textContent = '加载中…';
+    try {
+      const payload = await api('/api/env/history?hours=' + chart.hours +
+        '&bucket=' + chart.bucket);
+      chart.data = payload;
+      chart.bucket = Number(payload.bucket) || chart.bucket;
+      chart.records = new Map();
+      (payload.recs || []).forEach((r) => chart.records.set(Number(r[0]), r));
+      renderChart();
+    } catch (e) {
+      chart.data = null;
+      chart.records = new Map();
+      renderChart('读取失败 · 请检查设备连接');
+      $('chartMeta').textContent = '读取失败';
+    } finally {
+      chart.busy = false;
+    }
+  }
+
+  function hideChartTip() {
+    $('chartTip').style.display = 'none';
+    $('chartCursor').style.display = 'none';
+  }
+
+  function drawEmpty(ctx, width, height, text) {
+    ctx.fillStyle = '#71809a';
+    ctx.font = '13px -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, width / 2, height / 2);
+  }
+
+  function fillBar(ctx, x, y, w, h, r) {
+    if (ctx.roundRect) {
+      ctx.beginPath();
+      ctx.roundRect(x, y, w, h, r);
+      ctx.fill();
+    } else {
+      ctx.fillRect(x, y, w, h);
+    }
+  }
+
+  // 取某个指标在所有桶里的有效点
+  function chartPoints(key) {
+    const m = CHART_METRICS[key];
+    const points = [];
+    chart.records.forEach((r, hour) => {
+      if (!(Number(r[7]) & m.bit)) return;
+      const lo = Number(r[m.lo]) / 10;
+      const hi = Number(r[m.hi]) / 10;
+      if (!isFinite(lo) || !isFinite(hi)) return;
+      points.push({ hour: hour, lo: lo, hi: hi });
+    });
+    return points;
+  }
+
+  function renderChart(emptyText) {
+    const wrap = $('chartWrap');
+    const canvas = $('chartCanvas');
+    const width = Math.max(160, wrap.clientWidth);
+    const height = Math.max(160, wrap.clientHeight);
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * dpr);
+    canvas.height = Math.round(height * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    hideChartTip();
+
+    const padL = 12, padR = 12, padT = 12, padB = 26;
+    const plotW = width - padL - padR;
+    const plotH = height - padT - padB;
+    const payload = chart.data;
+    const now = payload ? Number(payload.now) || 0 : 0;
+    const hours = payload ? Number(payload.hours) || chart.hours : chart.hours;
+    const bucket = payload ? Number(payload.bucket) || 1 : (chart.bucket || 1);
+    const start = now - hours + 1;
+
+    const series = ['t', 'h', 'p'].filter((k) => chart.visible[k]).map((k) => {
+      const points = chartPoints(k);
+      let min = Infinity;
+      let max = -Infinity;
+      for (const p of points) {
+        if (p.lo < min) min = p.lo;
+        if (p.hi > max) max = p.hi;
+      }
+      return { key: k, m: CHART_METRICS[k], points: points, min: min, max: max };
+    });
+
+    // 图例里显示每组的当前范围；三组量纲不同，各自独立缩放
+    document.querySelectorAll('#chartLegend button').forEach((b) => {
+      const s = series.find((item) => item.key === b.dataset.metric);
+      const em = b.querySelector('em');
+      em.textContent = s && s.points.length
+        ? fmtValue(s.min, s.m.digits) + '–' + fmtValue(s.max, s.m.digits) + s.m.unit
+        : '';
+    });
+
+    if (!payload || !now) {
+      drawEmpty(ctx, width, height, '设备时间未同步 · 同步后才开始记录');
+      $('chartMeta').textContent = '--';
+      return;
+    }
+    const active = series.filter((s) => s.points.length > 0);
+    if (!active.length) {
+      drawEmpty(ctx, width, height,
+        emptyText || (series.length ? '暂无数据' : '已隐藏全部数据 · 点图例打开'));
+      $('chartMeta').textContent = '暂无数据';
+      return;
+    }
+
+    const slotW = plotW / Math.max(1, hours);
+    const xFor = (hour) => padL + (hour - start + 0.5) * slotW;
+
+    // 横向网格：三组量纲不同，不标 y 数值，具体数值看图例与点按提示
+    for (let i = 0; i <= 4; i++) {
+      const y = Math.round(padT + plotH * i / 4) + 0.5;
+      ctx.strokeStyle = i === 4 ? 'rgba(255,255,255,.12)' : 'rgba(255,255,255,.055)';
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(width - padR, y);
+      ctx.stroke();
+    }
+
+    // X 轴时间刻度
+    const tickStep = hours <= 24 ? 4
+      : (hours <= 168 ? 24
+        : (hours <= 720 ? 120
+          : (hours <= 8760 ? 720 : 8760)));
+    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = '#71809a';
+    const firstTick = Math.ceil(start / tickStep) * tickStep;
+    for (let h = firstTick; h <= now; h += tickStep) {
+      const d = chartDate(h);
+      let label;
+      if (hours <= 24) label = pad2(d.getUTCHours()) + ':00';
+      else if (hours <= 8760) label = (d.getUTCMonth() + 1) + '/' + d.getUTCDate();
+      else label = d.getUTCFullYear() + '年';
+      const x = xFor(h);
+      if (x < padL + 10 || x > width - padR - 10) continue;
+      ctx.fillText(label, x, height - padB + 8);
+    }
+
+    // 每组数据各自铺满绘图区，同一时间桶内并排画竖条
+    const n = active.length;
+    const barW = Math.max(1, Math.min((slotW * bucket * 0.72) / n, 10));
+    active.forEach((s, si) => {
+      const pad = (s.max - s.min) * 0.1 || Math.max(0.5, Math.abs(s.max) * 0.01);
+      const lo = s.min - pad;
+      const hi = s.max + pad;
+      const yFor = (v) => padT + plotH - (v - lo) / (hi - lo) * plotH;
+      const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+      grad.addColorStop(0, s.m.colors[0]);
+      grad.addColorStop(1, s.m.colors[1]);
+      ctx.fillStyle = grad;
+      const offset = (si - (n - 1) / 2) * barW;
+      for (const p of s.points) {
+        let center = padL + (p.hour - start + bucket / 2) * slotW + offset;
+        center = Math.max(padL + barW / 2,
+          Math.min(width - padR - barW / 2, center));
+        const x = center - barW / 2;
+        let y = yFor(p.hi);
+        let barH = yFor(p.lo) - y;
+        if (barH < 2) {
+          y -= (2 - barH) / 2;
+          barH = 2;
+        }
+        fillBar(ctx, x, y, barW, barH, Math.min(2.5, barW / 2));
+      }
+    });
+
+    // 最新一条的时间
+    let lastHour = -1;
+    for (const s of active) {
+      const last = s.points[s.points.length - 1];
+      if (last.hour > lastHour) lastHour = last.hour;
+    }
+    $('chartMeta').textContent = '最近 ' + chartRangeLabel(lastHour, bucket);
+  }
+
+  function chartHover(event) {
+    const payload = chart.data;
+    if (!payload || !payload.now) return;
+    const canvas = $('chartCanvas');
+    const rect = canvas.getBoundingClientRect();
+    const padL = 12, padR = 12;
+    const hours = Number(payload.hours) || chart.hours;
+    const bucket = Number(payload.bucket) || 1;
+    const now = Number(payload.now) || 0;
+    const start = now - hours + 1;
+    const plotW = rect.width - padL - padR;
+    const slotW = plotW / Math.max(1, hours);
+    const x = event.clientX - rect.left;
+    if (x < padL || x > rect.width - padR) { hideChartTip(); return; }
+
+    const idx = Math.floor((x - padL) / (slotW * bucket));
+    const key = (Math.floor(start / bucket) + idx) * bucket;
+    const rec = chart.records.get(key);
+    if (!rec) { hideChartTip(); return; }
+
+    const rows = [];
+    ['t', 'h', 'p'].forEach((k) => {
+      if (!chart.visible[k]) return;
+      const m = CHART_METRICS[k];
+      if (!(Number(rec[7]) & m.bit)) return;
+      rows.push('<i style="background:' + m.colors[0] + '"></i>' + m.title + ' ' +
+        fmtValue(Number(rec[m.lo]) / 10, m.digits) + '–' +
+        fmtValue(Number(rec[m.hi]) / 10, m.digits) + m.unit);
+    });
+    if (!rows.length) { hideChartTip(); return; }
+
+    const tip = $('chartTip');
+    tip.innerHTML = '<b>' + chartRangeLabel(key, bucket) + '</b><br>' + rows.join('<br>');
+    tip.style.display = 'block';
+
+    const cursorX = padL + (idx + 0.5) * slotW * bucket;
+    const cursor = $('chartCursor');
+    cursor.style.left = cursorX + 'px';
+    cursor.style.display = 'block';
+
+    const tipW = tip.offsetWidth;
+    let left = cursorX - tipW / 2;
+    left = Math.max(6, Math.min(rect.width - tipW - 6, left));
+    tip.style.left = left + 'px';
+    tip.style.top = '14px';
   }
 
   function nearestIndex(value) {
@@ -881,14 +1381,17 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
   //   正常显示 → 只有「关屏」
   //   正在关屏 → 「开屏」（占更大宽度）+「直接关屏」+ 自动断电倒数
   //   已断电   → 只有「开屏」
+  //   睡眠/自动关屏（非手动）→ 按钮置灰，只显示「已自动关屏」
   function applyScreen(state) {
     const btn = $('screenToggle');
     const manualOff = state.screenOff === true;
     const powered = state.screenPowered === true;
     const showing = state.screenContent === true;
+    const autoOff = !manualOff && !powered;
     btn.dataset.off = manualOff ? '1' : '0';
-    btn.textContent = manualOff ? '开屏' : '关屏';
+    btn.textContent = autoOff ? '已自动关屏' : (manualOff ? '开屏' : '关屏');
     btn.className = 'main' + (manualOff ? ' primary' : '');
+    btn.disabled = autoOff;
     // 「直接关屏」只在通电但已无画面（可以安全切断 MOS）时出现，
     // 自动断电剩余秒数直接写在按钮上
     const canCut = powered && !showing;
@@ -931,10 +1434,34 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
     } catch (e) { toast('退出测试失败', true); }
   });
 
+  // 首页时钟：取到设备时间后按本地时钟每秒走字，避免 3 秒轮询跳秒
+  let clockBase = 0;
+  let clockSyncedAt = 0;
+
+  function syncClock(text) {
+    const m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(text || '');
+    if (!m) {
+      clockBase = 0;
+      $('clock').textContent = text || '--';
+      return;
+    }
+    clockBase = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime();
+    clockSyncedAt = Date.now();
+    renderClock();
+  }
+
+  function renderClock() {
+    if (!clockBase) return;
+    const d = new Date(clockBase + Date.now() - clockSyncedAt);
+    $('clock').textContent =
+      d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' +
+      pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+  }
+
   async function loadStatus() {
     try {
       const s = await api('/api/status');
-      $('clock').textContent = s.time;
+      syncClock(s.time);
       $('syncMeta').textContent = s.synced ? '时间已同步' : '时间未同步';
       $('sysInfo').textContent = '固件 ' + s.fw + ' · 运行 ' + s.uptime + ' 秒';
       applyCountdown(s);
@@ -1202,10 +1729,79 @@ const char WEB_PAGE[] PROGMEM = R"ROOMLED(
     if (countdown.remaining <= 0) loadStatus();
   }, 1000);
 
+  // 温度 / 湿度 / 气压卡片：点击进入曲线面板，只显示对应那一组
+  document.querySelectorAll('.metric[data-chart]').forEach((el) => {
+    el.addEventListener('click', () => openChart(el.dataset.chart));
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openChart(el.dataset.chart);
+      }
+    });
+  });
+
+  $('chartClose').addEventListener('click', closeChart);
+  $('chartOverlay').addEventListener('click', (e) => {
+    if (e.target === $('chartOverlay')) closeChart();
+  });
+  // 图例开关：点一下显示/隐藏对应指标
+  $('chartLegend').addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    chart.visible[btn.dataset.metric] = !chart.visible[btn.dataset.metric];
+    syncChartControls();
+    renderChart();
+  });
+  $('chartRanges').addEventListener('click', (e) => {
+    const btn = e.target.closest('button');
+    if (!btn) return;
+    chart.hours = Number(btn.dataset.hours) || 24;
+    chart.bucket = Number(btn.dataset.bucket) || 1;
+    syncChartControls();
+    loadHistory();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('chartOverlay').classList.contains('open')) {
+      closeChart();
+    }
+  });
+  window.addEventListener('resize', () => {
+    if ($('chartOverlay').classList.contains('open')) renderChart();
+  });
+  $('chartCanvas').addEventListener('pointermove', chartHover);
+  $('chartCanvas').addEventListener('pointerdown', chartHover);
+  $('chartCanvas').addEventListener('pointerleave', hideChartTip);
+
+  // MCP 接口地址：跟随当前访问方式（mDNS 或 IP 直连）
+  const mcpUrl = location.origin + '/mcp';
+  $('mcpUrl').textContent = mcpUrl;
+  $('copyMcp').addEventListener('click', async () => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(mcpUrl);
+      } else {
+        // 局域网 http 不是安全上下文，clipboard API 不可用，退回 execCommand
+        const ta = document.createElement('textarea');
+        ta.value = mcpUrl;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (!ok) throw new Error('copy failed');
+      }
+      toast('MCP 地址已复制');
+    } catch (e) {
+      toast('复制失败，请长按地址手动复制', true);
+    }
+  });
+
   loadSettings();
   loadStatus();
   loadSensors();
   setInterval(loadStatus, 3000);
+  setInterval(renderClock, 1000);
   setInterval(loadSensors, 3000);
 </script>
 </body>

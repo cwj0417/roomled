@@ -2,11 +2,13 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <lwip/sockets.h>
 #include <functional>
 
 struct HttpRequest {
   String method;
   String path;
+  String query;
   String body;
 };
 
@@ -35,6 +37,19 @@ class HttpApiServer {
     client = server_.available();
 #endif
     if (!client) return false;
+
+    // 响应是一次阻塞 write 发出去的（/game 那页约 80KB）。手机读到一半掉线、
+    // 对端不再 ACK 时，send() 会一直卡在协议栈里把主循环拖死几秒甚至更久。
+    // 给 1 秒上限：发不完就直接断开，对端自然会重试。
+    {
+      const int fd = client.fd();
+      if (fd >= 0) {
+        struct timeval tv;
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+      }
+    }
 
     // 浏览器会提前建立空闲连接（预连接），这类连接没有请求数据。
     // 只短暂等待后就丢弃，避免 parse() 卡满超时把主循环一起拖住。
@@ -85,7 +100,12 @@ class HttpApiServer {
     request.method = requestLine.substring(0, firstSpace);
     request.path = requestLine.substring(firstSpace + 1, secondSpace);
     const int query = request.path.indexOf('?');
-    if (query >= 0) request.path = request.path.substring(0, query);
+    if (query >= 0) {
+      request.query = request.path.substring(query + 1);
+      request.path = request.path.substring(0, query);
+    } else {
+      request.query = "";
+    }
 
     int contentLength = 0;
     String upgrade;
@@ -93,13 +113,16 @@ class HttpApiServer {
     while (millis() < deadline) {
       String header = readLine(client, deadline);
       if (!header.length()) break;
-      if (header.startsWith("Content-Length:")) {
+      // HTTP 头名大小写不敏感：Node/undici fetch 之类客户端会发小写的 content-length
+      String lower = header;
+      lower.toLowerCase();
+      if (lower.startsWith("content-length:")) {
         contentLength = header.substring(15).toInt();
-      } else if (header.startsWith("Upgrade:")) {
+      } else if (lower.startsWith("upgrade:")) {
         upgrade = header.substring(8);
         upgrade.trim();
         upgrade.toLowerCase();
-      } else if (header.startsWith("Sec-WebSocket-Key:")) {
+      } else if (lower.startsWith("sec-websocket-key:")) {
         wsKey = header.substring(18);
         wsKey.trim();
       }
