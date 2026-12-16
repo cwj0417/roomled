@@ -12,6 +12,7 @@
  *
  * 4×4 布局（自上而下）：
  *   温度 / 湿度 / 气压
+ *   小号时间（时分）+ 小刷新按钮
  *   亮度 −  [当前亮度]  +   （交互按钮）
  *   换主题 / 关屏·开屏     （交互按钮）
  *   底部日期色块：月份方块 + 本周日期条，周末淡线，今天高亮
@@ -57,7 +58,7 @@ async function getJson(hosts, path) {
     try {
       const req = new Request(host + path);
       req.timeoutInterval = TIMEOUT_SEC;
-      req.headers = { Accept: "application/json" };
+      req.headers = { Accept: "application/json", "Cache-Control": "no-cache" };
       const data = await req.loadJSON();
       if (data) return data;
     } catch (e) {
@@ -92,7 +93,7 @@ async function fetchEnv() {
     try {
       const req = new Request(host + "/api/env");
       req.timeoutInterval = TIMEOUT_SEC;
-      req.headers = { Accept: "application/json" };
+      req.headers = { Accept: "application/json", "Cache-Control": "no-cache" };
       const data = await req.loadJSON();
       if (!data) continue;
       const env =
@@ -136,17 +137,19 @@ function nearestBrightIndex(value) {
   return best;
 }
 
-// 交互按钮触发的动作：处理完直接 return，由系统刷新小组件快照
+// 交互按钮触发的动作；返回可复用的最新状态，减少后续请求
 async function runAction(id) {
+  if (id === "refresh") return null;
+
   if (id === "brightness-down" || id === "brightness-up") {
     const s = await fetchSettings(ROOMLED_HOSTS);
-    if (!s || !Number.isFinite(s.brightness)) return;
+    if (!s || !Number.isFinite(s.brightness)) return null;
     const idx = nearestBrightIndex(s.brightness);
     const delta = id === "brightness-up" ? 1 : -1;
     const next = Math.max(0, Math.min(BRIGHT.length - 1, idx + delta));
-    if (next === idx) return;
+    if (next === idx) return { settings: s };
     await postJson(ROOMLED_HOSTS, "/api/settings", { brightness: BRIGHT[next] });
-    return;
+    return { settings: { ...s, brightness: BRIGHT[next] } };
   }
 
   if (id === "theme-next") {
@@ -164,16 +167,18 @@ async function runAction(id) {
       next = Math.floor(Math.random() * THEME_NAMES.length);
     }
     await postJson(ROOMLED_HOSTS, "/api/settings", { theme: next });
-    return;
+    return s ? { settings: { ...s, theme: next } } : null;
   }
 
   if (id === "screen-toggle") {
     const st = await fetchStatus(ROOMLED_HOSTS);
-    if (!st) return;
+    if (!st) return null;
     const isOn = st.contentOn && !st.manualOff;
     // on:false 走普通关屏：主循环 30 秒迟滞后再断电；on:true 恢复显示
     await postJson(ROOMLED_HOSTS, "/api/screen", { on: !isOn });
+    return null;
   }
+  return null;
 }
 
 // ── 小工具 ──────────────────────────────────────────────
@@ -304,6 +309,33 @@ function addDateStrip(root, now, width, k) {
 }
 
 // ── 4×4 控制区 ──────────────────────────────────────────
+
+function pad2(n) {
+  return n < 10 ? "0" + n : String(n);
+}
+
+function formatTime(d) {
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function addTimeRow(root, now, k) {
+  const row = root.addStack();
+  row.layoutHorizontally();
+  row.centerAlignContent();
+  row.setPadding(0, 16, 0, 14);
+
+  row.addSpacer();
+
+  const time = row.addText(formatTime(now));
+  time.font = monoFont(Math.round(12 * k), "regular");
+  time.textColor = C.dim;
+  time.lineLimit = 1;
+
+  const gap = row.addStack();
+  gap.size = new Size(Math.round(8 * k), 0);
+
+  addRoundButton(row, Math.round(26 * k), "arrow.clockwise", "刷新数据", "refresh");
+}
 
 function addRoundButton(parent, size, symbolName, label, actionId) {
   const b = parent.addStack();
@@ -465,6 +497,8 @@ function buildWidget(env, settings, status, now, large) {
   if (large) {
     root.addSpacer(16);
     addMetrics(root, env, colW, k);
+    root.addSpacer(8);
+    addTimeRow(root, now, k);
     root.addSpacer();
     addBrightnessRow(root, settings, k);
     root.addSpacer(20);
@@ -481,13 +515,117 @@ function buildWidget(env, settings, status, now, large) {
   return w;
 }
 
+const ACTION_TEXT = {
+  refresh: "正在刷新数据…",
+  "brightness-down": "正在降低亮度…",
+  "brightness-up": "正在提高亮度…",
+  "theme-next": "正在切换主题…",
+  "screen-toggle": "正在切换屏幕…",
+};
+
+function buildLoadingWidget(actionId, large) {
+  const w = new ListWidget();
+  const bg = new LinearGradient();
+  bg.colors = [C.bgA, C.bgB];
+  bg.locations = [0, 1];
+  w.backgroundGradient = bg;
+  w.setPadding(0, 0, 0, 0);
+
+  const width = w.size && w.size.width > 0 ? w.size.width : 341;
+  const height =
+    w.size && w.size.height > 0 ? w.size.height : large ? 357 : 162;
+  const innerW = width - 28;
+  const k = innerW / 301;
+
+  const root = w.addStack();
+  root.layoutVertically();
+  root.spacing = 0;
+  root.size = new Size(width, height);
+
+  root.addSpacer();
+
+  const iconRow = root.addStack();
+  iconRow.layoutHorizontally();
+  iconRow.size = new Size(width, 0);
+  iconRow.addSpacer();
+  const sym = SFSymbol.named("arrow.triangle.2.circlepath");
+  if (sym && typeof sym.applySemiboldWeight === "function") {
+    sym.applySemiboldWeight();
+  }
+  const icon = iconRow.addImage(sym.image);
+  icon.imageSize = new Size(30, 30);
+  icon.tintColor = C.hum;
+  iconRow.addSpacer();
+
+  root.addSpacer(12);
+
+  const textRow = root.addStack();
+  textRow.layoutHorizontally();
+  textRow.size = new Size(width, 0);
+  textRow.addSpacer();
+  const t = textRow.addText("加载中…");
+  t.font = Font.semiboldSystemFont(Math.round(17 * k));
+  t.textColor = C.text;
+  t.lineLimit = 1;
+  textRow.addSpacer();
+
+  root.addSpacer(6);
+
+  const subRow = root.addStack();
+  subRow.layoutHorizontally();
+  subRow.size = new Size(width, 0);
+  subRow.addSpacer();
+  const sub = subRow.addText(ACTION_TEXT[actionId] || "正在处理…");
+  sub.font = Font.systemFont(Math.round(12 * k));
+  sub.textColor = C.dim;
+  sub.lineLimit = 1;
+  subRow.addSpacer();
+
+  root.addSpacer();
+
+  w.refreshAfterDate = new Date(Date.now() + 60 * 1000);
+  return w;
+}
+
 // ── 入口 ────────────────────────────────────────────────
 
 async function main() {
-  // 交互按钮回调：执行动作后直接返回，由系统刷新小组件
+  const large =
+    !config.runsInWidget ||
+    config.widgetFamily === "large" ||
+    config.widgetFamily === "extraLarge";
+
+  // 交互按钮回调：先显示加载中，动作完成后重新拉数据并渲染最终画面
   const actionId = args.widgetAction && args.widgetAction.id;
   if (actionId) {
-    await runAction(actionId);
+    try {
+      Script.setWidget(buildLoadingWidget(actionId, large));
+    } catch (e) {
+      // 某些上下文不支持中途刷新，忽略
+    }
+
+    const updated = await runAction(actionId);
+
+    let env = null;
+    let settings = null;
+    let status = null;
+    const res = await fetchEnv();
+    env = res.env;
+    if (res.host) {
+      settings =
+        updated && updated.settings
+          ? updated.settings
+          : await fetchSettings([res.host]);
+      status = await fetchStatus([res.host]);
+    }
+
+    const finalWidget = buildWidget(env, settings, status, new Date(), large);
+    try {
+      Script.setWidget(finalWidget);
+    } catch (e) {
+      // 忽略，交由系统后续刷新
+    }
+    Script.complete();
     return;
   }
 
@@ -508,10 +646,6 @@ async function main() {
   }
 
   const now = new Date();
-  const large =
-    !config.runsInWidget ||
-    config.widgetFamily === "large" ||
-    config.widgetFamily === "extraLarge";
   const widget = buildWidget(env, settings, status, now, large);
 
   if (!config.runsInWidget) {
